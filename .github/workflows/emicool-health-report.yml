@@ -5,14 +5,14 @@ run-name: >-
   || 'Generate EMICOOL OCI health report' }}
 
 on:
-  # Optional on-time trigger: an external scheduler calls the
-  # workflow_dispatch API at 07:00 Africa/Cairo with scheduled_delivery=true
-  # (see README.md). Dispatched runs start within seconds, unlike GitHub's
-  # own cron, which has been starting this workflow hours late.
+  # Primary, on-time trigger: cron-job.org calls the workflow_dispatch API
+  # every day at 06:40 Africa/Cairo with scheduled_delivery=true (see
+  # README.md). Dispatched runs start within seconds; the report takes
+  # about 8-12 minutes and the email is then held until 07:00 Cairo.
   workflow_dispatch:
     inputs:
       scheduled_delivery:
-        description: "Daily 07:00 delivery: email the report once generated"
+        description: "Daily 07:00 delivery: email the report at 07:00 Cairo"
         type: boolean
         default: false
       send_email:
@@ -20,26 +20,30 @@ on:
         type: boolean
         default: false
   schedule:
-    # Daily run at 17:00 UTC; the report is emailed once generated.
-    # GitHub may start scheduled runs late. It is skipped when today's
-    # dispatched delivery already succeeded, so the report is never
-    # emailed twice. GitHub schedules run from the default branch.
-    - cron: "0 17 * * *" # 17:00 UTC every day
+    # Fallback only. GitHub has been starting this repository's scheduled
+    # runs 7-11 hours late, so it cannot deliver at 07:00 by itself. It is
+    # set after the dispatched delivery has finished and skips when that
+    # delivery succeeded, so a report still arrives (late) on days the
+    # external trigger fails, and never twice. An off-the-hour minute is
+    # used because GitHub delays top-of-the-hour schedules the most.
+    # Scheduled runs only fire from the default branch.
+    - cron: "37 5 * * *" # 07:37 Cairo in winter, 08:37 in summer
 
 permissions:
   contents: read
 
 jobs:
-  cairo-window:
+  delivery-check:
     name: Check for today's delivery
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: read
     outputs:
-      run: ${{ steps.window.outputs.run }}
+      run: ${{ steps.check.outputs.run }}
     steps:
-      - name: Skip if today's report was already delivered
-        id: window
+      - name: Skip the fallback if today's report was delivered
+        id: check
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -53,16 +57,18 @@ jobs:
             exit 0
           fi
 
-          # Skip when today's (UTC) dispatched delivery already succeeded
-          # or is still running, so the report is never emailed twice.
-          utc_midnight="$(TZ=UTC date -d 'today 00:00' +%s)"
+          # Today's 06:40 Cairo delivery is at most ~12 hours older than
+          # this fallback (even with GitHub's delays) and yesterday's is
+          # at least ~23 hours older, so a 20-hour window finds exactly
+          # today's run without any time-zone or DST arithmetic.
+          since="$(( $(date +%s) - 20 * 3600 ))"
           delivered_today="$(
             gh run list \
               --workflow emicool-health-report.yml \
               --event workflow_dispatch \
               --limit 50 \
               --json displayTitle,status,conclusion,createdAt \
-            | jq --argjson since "${utc_midnight}" '[
+            | jq --argjson since "${since}" '[
                 .[]
                 | select(.displayTitle == "EMICOOL daily 07:00 delivery")
                 | select((.createdAt | fromdateiso8601) >= $since)
@@ -71,20 +77,20 @@ jobs:
           )"
 
           if (( delivered_today > 0 )); then
-            echo "Skipping: today's dispatched delivery already ran."
+            echo "Skipping: today's 07:00 delivery already ran."
             echo "run=false" >> "${GITHUB_OUTPUT}"
           else
-            echo "Generating today's 17:00 UTC report."
+            echo "::warning title=Late delivery::No 07:00 delivery ran today; the fallback is sending the report now. Check the cron-job.org trigger."
             echo "run=true" >> "${GITHUB_OUTPUT}"
           fi
 
   generate-report:
     name: Generate EMICOOL report
-    needs: cairo-window
-    if: needs.cairo-window.outputs.run == 'true'
+    needs: delivery-check
+    if: needs.delivery-check.outputs.run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    # Job-level so the lightweight cairo-window checks are never queued
+    timeout-minutes: 60
+    # Job-level so the lightweight delivery checks are never queued
     # (and cancelled while pending) behind a running report.
     concurrency:
       group: emicool-oci-health-report
@@ -145,13 +151,28 @@ jobs:
           echo "OCI_CONFIG_DIRECTORY=${oci_directory}" >> "${GITHUB_ENV}"
 
       - name: Generate EMICOOL health report
+        shell: bash
         run: |
-          mkdir -p reports
-          python oci_health_check.py \
-            --profile EMICOOL \
-            --customer-name "EMICOOL" \
-            --config-file "${OCI_CONFIG_FILE}" \
-            --output reports
+          set -uo pipefail
+
+          # One retry: a transient OCI API or network failure should not
+          # cost the day's report.
+          for attempt in 1 2; do
+            rm -rf reports
+            mkdir -p reports
+            if python oci_health_check.py \
+              --profile EMICOOL \
+              --customer-name "EMICOOL" \
+              --config-file "${OCI_CONFIG_FILE}" \
+              --output reports; then
+              exit 0
+            fi
+            if (( attempt == 1 )); then
+              echo "::warning::Report generation failed; retrying in 60 seconds."
+              sleep 60
+            fi
+          done
+          exit 1
 
       - name: Remove OCI credentials from runner
         if: always()
@@ -169,6 +190,19 @@ jobs:
           path: reports/
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Hold email until 07:00 Cairo
+        if: success() && inputs.scheduled_delivery
+        shell: bash
+        run: |
+          # The 06:40 dispatch leaves margin for slow runs; a report ready
+          # early waits here so the email lands at 07:00. Waits longer
+          # than 30 minutes (a manual run in the small hours) are skipped.
+          seconds="$(( $(TZ=Africa/Cairo date -d 'today 07:00' +%s) - $(date +%s) ))"
+          if (( seconds > 0 && seconds <= 1800 )); then
+            echo "Report ready; holding the email ${seconds}s until 07:00 Cairo."
+            sleep "${seconds}"
+          fi
 
       - name: Email report to Ziad
         if: >-

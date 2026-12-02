@@ -11,6 +11,7 @@ import re
 import smtplib
 import ssl
 import sys
+import time
 import zipfile
 from email.message import EmailMessage
 from email.utils import make_msgid
@@ -336,19 +337,47 @@ def main():
         print(f"Dry run: message written to {os.environ['EMAIL_DRY_RUN']}.")
         return
 
-    try:
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as smtp:
-            smtp.ehlo()
-            smtp.starttls(context=ssl.create_default_context())
-            smtp.ehlo()
-            smtp.login(smtp_username, smtp_password)
-            smtp.send_message(message)
-    except (OSError, smtplib.SMTPException) as exc:
-        print(
-            f"::error title=Email was not sent::{type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    # Retry transient network/SMTP failures so a brief Gmail hiccup does
+    # not cost the day's delivery. Authentication errors are permanent,
+    # so they fail immediately.
+    attempts = 3
+    sent = False
+    for attempt in range(1, attempts + 1):
+        try:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=ssl.create_default_context())
+                smtp.ehlo()
+                smtp.login(smtp_username, smtp_password)
+                smtp.send_message(message)
+                sent = True
+            break
+        except smtplib.SMTPAuthenticationError as exc:
+            print(
+                f"::error title=Email was not sent::SMTP login failed "
+                f"({exc.smtp_code}). Check EMICOOL_REPORT_SMTP_USERNAME and "
+                "the Gmail app password in EMICOOL_REPORT_SMTP_PASSWORD.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        except (OSError, smtplib.SMTPException) as exc:
+            if sent:
+                # The server accepted the message and only closing the
+                # connection failed; resending would duplicate the email.
+                break
+            if attempt == attempts:
+                print(
+                    f"::error title=Email was not sent::"
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            delay = 30 * attempt
+            print(
+                f"::warning::Email attempt {attempt} failed "
+                f"({type(exc).__name__}); retrying in {delay}s."
+            )
+            time.sleep(delay)
 
     print(
         f"Email sent to {recipient} with {zip_name} "

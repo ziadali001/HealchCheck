@@ -304,15 +304,21 @@ def is_non_production(resource):
     return False
 
 
+PLURAL_MARKER_PATTERN = re.compile(r"(\d[\d,]*)([^\d(]*?)\((e?s)\)")
+
+
 def resolve_plurals(text):
-    """Turn "1 instance(s)" into "1 instance", using the first number."""
-    match = re.search(r"\d[\d,]*", text)
-    singular = match is not None and match.group(0) == "1"
-    return (
-        text
-        .replace("(es)", "" if singular else "es")
-        .replace("(s)", "" if singular else "s")
-    )
+    """
+    Turn "1 instance(s)" into "1 instance". Each "(s)"/"(es)" follows the
+    number nearest before it, so "5 accounts share 1 mailbox(es)" keeps
+    "mailbox" singular; markers with no number before them become plural.
+    """
+    def resolve(match):
+        number, words, suffix = match.groups()
+        return number + words + ("" if number == "1" else suffix)
+
+    text = PLURAL_MARKER_PATTERN.sub(resolve, text)
+    return text.replace("(es)", "es").replace("(s)", "s")
 
 
 def backup_stored_gb(backup):
@@ -885,9 +891,15 @@ class OCIHealthCheck:
                 compartment_id=self.tenancy_id
             )
 
+            # Problems belong to the compartment of the affected resource,
+            # so the whole tree must be searched; only open problems count
+            # (resolved and dismissed ones are history, not findings).
             problems = self.get_all(
                 client.list_problems,
-                compartment_id=self.tenancy_id
+                compartment_id=self.tenancy_id,
+                compartment_id_in_subtree=True,
+                access_level="ACCESSIBLE",
+                lifecycle_detail="OPEN"
             )
 
             self.data["cloud_guard"] = {
@@ -1801,51 +1813,40 @@ class OCIHealthCheck:
 
             for adb in adbs:
 
-                cpu_cores = safe(
-                    getattr(adb, "cpu_core_count", None), None
-                )
-
-                if cpu_cores is None:
-                    cpu_cores = safe(
-                        getattr(adb, "ocpu_count", None), 0
-                    ) or 0
-
-                storage_tb = safe(
-                    getattr(adb, "data_storage_size_in_tbs", None), 0
-                ) or 0
-
-                # Autonomous Databases have no direct memory field --
-                # memory scales with compute units instead, at a fixed
-                # per-unit rate that differs between the older
-                # OCPU-based and newer ECPU-based compute models.
+                # ECPU databases (the default since 2023) report
+                # cpu_core_count as 0 and size compute with compute_count
+                # instead; OCPU databases use cpu_core_count / ocpu_count.
                 compute_model = safe(
                     getattr(adb, "compute_model", None), ""
                 )
 
                 if compute_model == "ECPU":
-                    compute_count = safe(
-                        getattr(adb, "compute_count", None), 0
-                    ) or 0
-                    memory_per_unit = safe(
-                        getattr(
-                            adb,
-                            "memory_per_compute_unit_in_gbs",
-                            None
-                        ),
-                        0
+                    cpu_cores = getattr(adb, "compute_count", None) or 0
+                    memory_per_unit = getattr(
+                        adb, "memory_per_compute_unit_in_gbs", None
                     ) or 0
                 else:
-                    compute_count = cpu_cores
-                    memory_per_unit = safe(
-                        getattr(
-                            adb,
-                            "memory_per_oracle_compute_unit_in_gbs",
-                            None
-                        ),
-                        0
+                    cpu_cores = (
+                        getattr(adb, "cpu_core_count", None)
+                        or getattr(adb, "ocpu_count", None)
+                        or getattr(adb, "compute_count", None)
+                        or 0
+                    )
+                    memory_per_unit = getattr(
+                        adb, "memory_per_oracle_compute_unit_in_gbs", None
                     ) or 0
 
-                memory_gb = compute_count * memory_per_unit
+                # Autonomous Databases have no direct memory field --
+                # memory scales with the number of compute units.
+                memory_gb = cpu_cores * memory_per_unit
+
+                # ECPU databases are provisioned in GB, so the TB field is
+                # often 0; prefer the GB figure when it is set.
+                storage_gb = (
+                    getattr(adb, "data_storage_size_in_gbs", None)
+                    or (getattr(adb, "data_storage_size_in_tbs", None) or 0)
+                    * 1024
+                )
 
                 result.append({
                     "resource_type": "Autonomous Database",
@@ -1862,7 +1863,7 @@ class OCIHealthCheck:
                     ),
                     "cpu_cores": cpu_cores,
                     "memory_gb": memory_gb,
-                    "storage_gb": storage_tb * 1024,
+                    "storage_gb": storage_gb,
                     "time_created": iso(
                         getattr(adb, "time_created", None)
                     )
@@ -2412,13 +2413,14 @@ class OCIHealthCheck:
             compartment_id=compartment_id
         )
 
+        # AlarmStatusSummary carries the alarm OCID in `id`.
         return {
-            getattr(status, "alarm_id", None): safe(
+            status.id: safe(
                 getattr(status, "status", None),
                 "UNKNOWN"
             )
             for status in statuses
-            if getattr(status, "alarm_id", None)
+            if getattr(status, "id", None)
         }
 
     def collect_alarms(
@@ -3555,7 +3557,8 @@ class OCIHealthCheck:
         }
 
         def add(severity, category, title, detail, action,
-                items=None, savings=None, effort="Medium", section=None):
+                items=None, savings=None, effort="Medium", section=None,
+                affected_count=None):
             names = [str(x).strip() for x in (items or []) if x]
             recommendations.append({
                 "severity": severity,
@@ -3563,7 +3566,14 @@ class OCIHealthCheck:
                 "title": resolve_plurals(title),
                 "detail": detail,
                 "action": action,
-                "affected_count": len(items or []),
+                # Defaults to the number of listed items; pass it when the
+                # items are a grouping (e.g. top rules) rather than the
+                # affected resources themselves.
+                "affected_count": (
+                    affected_count
+                    if affected_count is not None
+                    else len(items or [])
+                ),
                 "affected": names[:10],
                 "affected_all": names,
                 "estimated_savings": (
@@ -4102,7 +4112,8 @@ class OCIHealthCheck:
                     f"{rule} ({count})"
                     for rule, count in cloud_guard.get("top_rules", [])
                 ],
-                effort="High"
+                effort="High",
+                affected_count=cloud_guard["problems"]
             )
 
         iam_users = data.get("iam", {}).get("users", [])
@@ -4348,16 +4359,26 @@ class OCIHealthCheck:
                 r for r in public_ip_instances
                 if r.get("state") == "RUNNING"
             ]
+            stopped_public = len(public_ip_instances) - len(running_public)
+            if not stopped_public:
+                exposure = "All of them are running now."
+            elif not running_public:
+                exposure = (
+                    "None are running now, but they would be exposed "
+                    "again as soon as they start."
+                )
+            else:
+                exposure = resolve_plurals(
+                    f"{len(running_public)} running now; "
+                    f"{stopped_public} stopped instance(s) would be "
+                    "exposed again as soon as they start."
+                )
             add(
                 "medium" if running_public else "low",
                 "Security",
                 f"{len(public_ip_instances)} instance(s) with a public IP",
                 "Instances exposed directly to the internet increase "
-                f"the attack surface. {len(running_public)} of them "
-                f"are running now and "
-                f"{len(public_ip_instances) - len(running_public)} are "
-                "stopped, which would be exposed again as soon as they "
-                "start.",
+                f"the attack surface. {exposure}",
                 "Confirm each needs a public IP; restrict ingress with "
                 "NSGs/security lists, or move behind a load balancer, "
                 "WAF or the Bastion service.",
@@ -7934,7 +7955,7 @@ def _render_database(data, ctx):
     ) + _table(
         [
             "Database", "Type", "Region", "State", "Shape / workload",
-            "Version", ("OCPUs", "num"), ("Memory (GB)", "num"),
+            "Version", ("OCPUs / ECPUs", "num"), ("Memory (GB)", "num"),
             ("Storage (GB)", "num")
         ],
         rows,

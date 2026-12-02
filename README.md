@@ -7,19 +7,28 @@ recipient only. It does not send reports to an EMICOOL customer address.
 
 ## When it runs
 
-The report runs every day at **07:00 Cairo time** (Africa/Cairo, DST-aware)
-and is emailed as soon as it has been generated.
+The report is emailed every day at **07:00 Cairo time** (Africa/Cairo,
+DST-aware):
 
-GitHub does not guarantee the start time of scheduled runs and has started
-this workflow several hours late. For an on-time 07:00 start, also set up the
-external trigger below: it starts the workflow through the GitHub API with
-`scheduled_delivery=true`, and the GitHub schedule then skips that day so the
-report is never emailed twice.
+1. **cron-job.org** (required for 07:00) starts the workflow through the
+   GitHub API at **06:40 Cairo** with `scheduled_delivery=true`. The run
+   starts within seconds, generates the report (about 8–12 minutes), then
+   holds the email until 07:00.
+2. **GitHub's own schedule** (`37 5 * * *` UTC) is only a fallback. GitHub
+   has started this workflow's scheduled runs 7–11 hours late, so it cannot
+   meet 07:00 by itself. It skips when that day's 07:00 delivery succeeded,
+   so the report arrives late, but still arrives, on days the external
+   trigger fails, and is never emailed twice. A fallback run shows a
+   **Late delivery** warning in its summary.
+
+GitHub disables scheduled workflows in public repositories after 60 days
+without commits. That only affects the fallback; the cron-job.org trigger
+keeps working.
 
 It can also be started from the **Actions** tab with **Run workflow**; tick
-**send_email** or **scheduled_delivery** to email the report. Each run
-uploads the generated files as an artifact named
-`emicool-oci-health-report-<run number>` and retains it for 30 days.
+**send_email** to email the report immediately. Each run uploads the
+generated files as an artifact named `emicool-oci-health-report-<run number>`
+and retains it for 30 days.
 
 ### Setting up the 07:00 trigger (cron-job.org)
 
@@ -29,7 +38,10 @@ uploads the generated files as an artifact named
    Set an expiry date and note when it must be renewed.
 2. At [cron-job.org](https://cron-job.org), create a cron job:
    - **URL:** `https://api.github.com/repos/ziadali001/HealchCheck/actions/workflows/emicool-health-report.yml/dispatches`
-   - **Schedule:** every day at 07:00, time zone **Africa/Cairo**
+   - **Schedule:** every day at **06:40**, time zone **Africa/Cairo**
+     (20 minutes before delivery; the run holds the email until 07:00)
+   - **Notifications:** enable "notify me when execution fails" so a
+     rejected request (for example an expired token) is noticed the same day
    - **Advanced > Request method:** `POST`
    - **Advanced > Headers:**
      - `Authorization: Bearer <token>`
@@ -41,8 +53,12 @@ uploads the generated files as an artifact named
 3. Use **Test run**: GitHub answers `204 No Content`, and a run named
    **EMICOOL daily 07:00 delivery** appears in the **Actions** tab.
 
-Any other scheduler that can send this POST request at 07:00 Cairo (Azure
+Any other scheduler that can send this POST request at 06:40 Cairo (Azure
 Logic Apps, Power Automate, a server cron job) works the same way.
+
+The token expires on the date you chose: renew it and update the
+`Authorization` header before then, or the 07:00 email stops and only the
+late fallback arrives.
 
 ## Required GitHub Actions secrets
 
@@ -60,8 +76,8 @@ these repository secrets:
 
 ## Test-email configuration
 
-Successful reports are emailed from `ziad.cee@gmail.com` to
-`zma.cee@gmail.com` as a ZainTech-branded HTML email with the
+Successful reports are emailed from `ziad.cee@gmail.com` to the address in
+`REPORT_TEST_RECIPIENT` in the workflow, as a ZainTech-branded HTML email with the
 subject `EMICOOL | OCI Daily Health Report | <date> | <status>`. The HTML and
 JSON reports are attached as one zip. There are no customer
 recipients in the workflow.
